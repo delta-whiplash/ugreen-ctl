@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""UGREEN earbuds control on Linux over Bluetooth SPP (classic).
+
+Protocol recovered from UGREEN_V1.0.2 APK (jadx, 2026-12-18):
+  frame  : AA BB CC | cmd(1) | len(1) | payload(len) | crc16-le(2)
+  crc16  : custom variant, init 0xFFFF (ported from Crc16UtilKt.crc16)
+  SPP    : UUID 66666666-6666-6666-6666-666666666666 (DeviceManager.SPP_UUID)
+  ANC    : cmd 9, payload (level << 4) | mode
+           mode  : 0 off, 1 on, 2 transparency
+           level : 10 deep, 11 medium, 12 light, 13 auto
+  EQ     : cmd 5, payload preset id
+           0 classic, 1 bass, 2 vocal, 3 minyao, 4 dianzi, 5 liuxing, 6 gudian, 7 yaogun
+  Config : cmd 4 (state dump incl. battery), version cmd 1, game mode switch
+
+Transport is classic RFCOMM/SPP through BlueZ's Profile1 D-Bus API: no BLE
+scanning, no polling -- the socket exists only while the headset is connected.
+"""
+from __future__ import annotations
+
+import argparse
+import socket
+import struct
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+# The APK hardcodes 66666666-..., but the headset's SDP record advertises the
+# standard Serial Port UUID (00001101-...), confirmed with bluetoothctl info.
+# Try the standard one first, then the app's custom UUID.
+SPP_UUIDS = ["00001101-0000-1000-8000-00805f9b34fb",
+             "66666666-6666-6666-6666-666666666666"]
+PROFILE_PATH = "/org/opencode/UgreenControl/profile"
+BUS_NAME = "org.opencode.UgreenControl"
+
+SEND_SOF = bytes([0xAA, 0xBB, 0xCC])
+RESP_SOF = bytes([0xDD, 0xEE, 0xFF])
+NOTIFY_SOF = bytes([0x85, 0x86, 0x87])
+
+ANC_MODES = {"off": 0, "on": 1, "trans": 2}
+ANC_LEVELS = {"deep": 10, "medium": 11, "light": 12, "auto": 13}
+EQ_PRESETS = {"classic": 0, "bass": 1, "vocal": 2, "minyao": 3, "dianzi": 4, "liuxing": 5, "gudian": 6, "yaogun": 7}
+
+
+def crc16(data: bytes) -> int:
+    # CRC-16/CCITT, init 0xFFFF, poly 0x1021. Validated against the headset:
+    # its reply "dd ee ff 09 01 01 a1 7d d6" carries crc 0xd67d over
+    # "09 01 01 a1", which this function reproduces exactly.
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def frame(cmd: int, payload: bytes = b"") -> bytes:
+    body = bytes([cmd, len(payload)]) + payload
+    return SEND_SOF + body + struct.pack("<H", crc16(body))
+
+
+def cache(obj, tool: str) -> None:
+    import json, os, pathlib
+    path = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / tool / "status.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj))
+
+
+def pretty(data: bytes) -> str:
+    return " ".join(f"{b:02x}" for b in data)
+
+
+ANC_NAMES = {0: "off", 1: "on", 2: "trans"}
+LEVEL_NAMES = {10: "deep", 11: "medium", 12: "light", 13: "auto"}
+EQ_NAMES = {v: k for k, v in EQ_PRESETS.items()}
+
+
+def parse_status(reply: bytes) -> dict:
+    """Parse a config reply (cmd 4) into battery / anc / eq.
+
+    Offsets validated against the live headset (2026-12-18): after sending
+    ANC on/deep (a1) and EQ bass (01), the reply payload contains
+    "16 50 ff ff a1 01 ..." -- so battery is 0..2 (7 bits level, bit 7
+    charging), ANC is byte 4 ((level << 4) | mode) and EQ is byte 5. Byte 3
+    is still unknown (0xff seen). A battery level of 127 with the charging
+    bit set is the "not present" sentinel (the case here).
+    """
+    payload = reply[5:-2]
+    if len(payload) < 6:
+        return {"error": "short reply", "raw": pretty(reply)}
+
+    def level(byte):
+        if byte == 0xFF:
+            return None
+        return {"level": byte & 0x7F, "charging": bool(byte >> 7)}
+
+    anc = payload[4]
+    return {
+        "left": level(payload[0]),
+        "right": level(payload[1]),
+        "case": level(payload[2]),
+        "anc": {"mode": ANC_NAMES.get(anc & 0x0F, anc & 0x0F), "level": LEVEL_NAMES.get(anc >> 4, anc >> 4)},
+        "eq": EQ_NAMES.get(payload[5], payload[5]),
+    }
+
+
+class Profile(dbus.service.Object):
+    def __init__(self, bus, on_socket):
+        super().__init__(bus, PROFILE_PATH)
+        self.on_socket = on_socket
+
+    @dbus.service.method("org.bluez.Profile1", in_signature="", out_signature="")
+    def Release(self):
+        pass
+
+    @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}", out_signature="")
+    def NewConnection(self, device, fd, properties):
+        sock = socket.socket(fileno=fd.take())
+        self.on_socket(sock)
+
+    @dbus.service.method("org.bluez.Profile1", in_signature="o", out_signature="")
+    def RequestDisconnection(self, device):
+        pass
+
+
+def adapter_path(bus):
+    obj = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+    for path, _ in obj.GetManagedObjects().items():
+        if path.startswith("/org/bluez/hci"):
+            return str(path)
+    sys.exit("no bluetooth adapter found under /org/bluez")
+
+
+def device_path(bus, adapter, address):
+    suffix = "dev_" + address.upper().replace(":", "_")
+    return f"{adapter}/{suffix}"
+
+
+def open_socket(bus, adapter, address, timeout=20):
+    """Register the SPP profile, connect the device, return the socket."""
+    loop = GLib.MainLoop()
+    holder = {}
+
+    def on_socket(sock):
+        holder["sock"] = sock
+        loop.quit()
+
+    # No well-known name: owning one on the system bus needs a D-Bus policy,
+    # and BlueZ only needs the object to live on this connection's unique name.
+    Profile(bus, on_socket)
+
+    opts = {"Role": dbus.String("client"), "Name": dbus.String("UGREEN Control"), "AutoConnect": dbus.Boolean(True)}
+    for uuid in SPP_UUIDS:
+        # Low-level call: ProfileManager1 has no introspection data, so
+        # dbus-python cannot infer the signatures by itself.
+        # ProfileManager1 lives on /org/bluez, not on the adapter (BlueZ 5.88).
+        msg = dbus.lowlevel.MethodCallMessage("org.bluez", "/org/bluez", "org.bluez.ProfileManager1", "RegisterProfile")
+        msg.append(dbus.ObjectPath(PROFILE_PATH), signature="o")
+        msg.append(dbus.String(uuid), signature="s")
+        msg.append(opts, signature="a{sv}")
+        try:
+            bus.send_message_with_reply_and_block(msg, 10000)
+        except dbus.DBusException as e:
+            if "AlreadyExists" not in e.get_dbus_name():
+                raise
+
+    dev_obj = bus.get_object("org.bluez", device_path(bus, adapter, address))
+    device = dbus.Interface(dev_obj, "org.bluez.Device1")
+
+    # Fail fast when the headset is off: BlueZ (device trusted) reconnects it
+    # on its own when it powers up, no need to hold a 20 s wait open.
+    props = dbus.Interface(dev_obj, "org.freedesktop.DBus.Properties")
+    if not props.Get("org.bluez.Device1", "Connected"):
+        sys.exit(2)
+
+    GLib.timeout_add_seconds(1, lambda: (device.Connect(), False)[1])
+
+    def connect_profiles():
+        for uuid in SPP_UUIDS:
+            try:
+                device.ConnectProfile(uuid)
+                return False
+            except dbus.DBusException:
+                continue
+        return False
+
+    GLib.timeout_add_seconds(4, connect_profiles)
+
+    def give_up():
+        loop.quit()
+        return False
+
+    GLib.timeout_add_seconds(timeout, give_up)
+    loop.run()
+
+    if "sock" not in holder:
+        sys.exit("timed out waiting for the SPP socket (is the headset on and paired?)")
+    return holder["sock"]
+
+
+def exchange(sock, cmd, payload=b"", timeout=3.0):
+    """Send one command and return the reply frame (validated by its CRC).
+
+    The headset's length byte does not match its actual payload length (it
+    replies with 2 bytes while announcing 1), so the frame end is found by
+    validating the trailing CRC16-CCITT instead of trusting that field.
+    """
+    sock.sendall(frame(cmd, payload))
+    sock.settimeout(timeout)
+    buf = b""
+    try:
+        while True:
+            chunk = sock.recv(256)
+            if not chunk:
+                break
+            buf += chunk
+            for sof in (RESP_SOF, NOTIFY_SOF):
+                if buf.startswith(sof) and len(buf) > 5:
+                    body = buf[3:-2]
+                    if crc16(body) == int.from_bytes(buf[-2:], "little"):
+                        return buf
+    except socket.timeout:
+        pass
+    return buf
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--addr", default=None, help="headset MAC, e.g. AA:BB:CC:DD:EE:FF")
+    ap.add_argument("--raw", default=None, help="send raw hex frame instead, e.g. 'aabbcc0901 11'")
+    sub = ap.add_subparsers(dest="cmd")
+
+    anc = sub.add_parser("anc", help="noise control")
+    anc.add_argument("mode", choices=["on", "off", "trans", "cycle"])
+    anc.add_argument("--level", choices=list(ANC_LEVELS), default="deep")
+
+    eq = sub.add_parser("eq", help="equalizer preset")
+    eq.add_argument("preset", choices=list(EQ_PRESETS))
+
+    sub.add_parser("battery", help="read config dump (battery + state)")
+    status = sub.add_parser("status", help="battery / ANC / EQ as JSON")
+    status.add_argument("--reply", action="store_true", help="also print the raw reply")
+    sub.add_parser("version", help="read firmware version")
+    listen = sub.add_parser("listen", help="dump every frame until Ctrl+C")
+    listen.add_argument("--seconds", type=float, default=None)
+
+    args = ap.parse_args()
+
+    address = args.addr or read_default_addr()
+    if not address and not args.raw:
+        sys.exit("no headset address: pass --addr or set it in ~/.config/ugreen-ctl.conf")
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    adapter = adapter_path(bus)
+    sock = open_socket(bus, adapter, address)
+
+    if args.raw:
+        sock.sendall(bytes.fromhex(args.raw.replace(" ", "")))
+        sock.settimeout(2.0)
+        try:
+            print(pretty(sock.recv(256)))
+        except socket.timeout:
+            print("(no reply)")
+    elif args.cmd == "anc":
+        mode = args.mode
+        if mode == "cycle":
+            mode = next_mode(sock)
+        payload = bytes([(ANC_LEVELS[args.level] << 4) | ANC_MODES[mode]])
+        print(pretty(exchange(sock, 9, payload)))
+    elif args.cmd == "eq":
+        print(pretty(exchange(sock, 5, bytes([EQ_PRESETS[args.preset]]))))
+    elif args.cmd == "battery":
+        print(pretty(exchange(sock, 4)))
+    elif args.cmd == "status":
+        reply = exchange(sock, 4)
+        import json
+        out = parse_status(reply)
+        cache(out, "ugreen-ctl")
+        if args.reply:
+            out["raw"] = pretty(reply)
+        print(json.dumps(out, indent=2))
+    elif args.cmd == "version":
+        print(pretty(exchange(sock, 1)))
+    elif args.cmd == "listen":
+        import time
+        end = time.time() + args.seconds if args.seconds else None
+        sock.settimeout(1.0)
+        while end is None or time.time() < end:
+            try:
+                data = sock.recv(256)
+                if data:
+                    print(pretty(data), flush=True)
+            except socket.timeout:
+                continue
+    else:
+        ap.print_help()
+
+
+def read_default_addr():
+    try:
+        with open(f"{__import__('os').path.expanduser('~')}/.config/ugreen-ctl.conf") as f:
+            for line in f:
+                if line.strip().startswith("address"):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def next_mode(sock):
+    # Cycle on -> trans -> off from the last ANC reply we stored (the headset
+    # echoes its state when the command is accepted). Runtime state on purpose:
+    # it resets with the session and never lies for long.
+    import os
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "ugreen-ctl-anc")
+    try:
+        last = open(path).read().strip()
+    except OSError:
+        last = "1"
+    nxt = {"1": ("trans", "2"), "2": ("off", "0")}.get(last, ("on", "1"))
+    open(path, "w").write(nxt[1])
+    return nxt[0]
+
+
+if __name__ == "__main__":
+    main()
