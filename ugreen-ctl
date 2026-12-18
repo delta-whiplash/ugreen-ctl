@@ -255,7 +255,12 @@ def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
     adapter = adapter_path(bus)
-    sock = open_socket(bus, adapter, address)
+    try:
+        sock = open_socket(bus, adapter, address)
+    except SystemExit as e:
+        if e.code == 2:
+            clear_cache()
+        raise
 
     if args.raw:
         sock.sendall(bytes.fromhex(args.raw.replace(" ", "")))
@@ -297,6 +302,12 @@ def main():
                 continue
     else:
         ap.print_help()
+
+
+def clear_cache(tool: str = "ugreen-ctl") -> None:
+    import os, pathlib
+    path = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / tool / "status.json"
+    path.unlink(missing_ok=True)
 
 
 def read_default_addr():
