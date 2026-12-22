@@ -13,12 +13,13 @@ import Caelestia.I18n
 
 // UGREEN HiTune control card, AirPods-style flow in Caelestia's visual language:
 // a segmented "Listening mode" control (icon + label, selected pill), battery in
-// the header, equalizer below. State comes from ~/.local/bin/ugreen-ctl over
+// the header, equalizer below. State comes from ugreen-ctl (found in PATH:
+// /usr/bin from the AUR package, ~/.local/bin from install.sh) over
 // Bluetooth SPP; no polling, one query when the card loads and after commands.
 StyledRect {
     id: root
 
-    readonly property string ctl: Quickshell.env("HOME") + "/.local/bin/ugreen-ctl"
+    readonly property string ctl: "ugreen-ctl"
     property var status: null
     property bool busy: false
 

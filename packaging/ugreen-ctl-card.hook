@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = ugreen-ctl
+
+[Action]
+Description = Deploying the UGREEN card into Caelestia...
+When = PostTransaction
+Exec = /usr/bin/caelestia-ugreen-card

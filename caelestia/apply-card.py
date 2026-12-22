@@ -18,7 +18,11 @@ USER_HOME = pathlib.Path(pwd.getpwnam(os.environ.get("SUDO_USER") or pwd.getpwui
 BASE = pathlib.Path("/etc/xdg/quickshell/caelestia/modules/utilities")
 CONTENT = BASE / "Content.qml"
 CARD = BASE / "cards/UgreenCard.qml"
-SOURCE_CARD = USER_HOME / ".local/share/caelestia-ugreen-card/UgreenCard.qml"
+# The AUR package owns the card under /usr/share; the per-user copy is the
+# fallback for source checkouts and install.sh setups.
+PACKAGED_CARD = pathlib.Path("/usr/share/ugreen-ctl/caelestia/UgreenCard.qml")
+USER_CARD = USER_HOME / ".local/share/caelestia-ugreen-card/UgreenCard.qml"
+SOURCE_CARD = PACKAGED_CARD if PACKAGED_CARD.exists() else USER_CARD
 
 if not SOURCE_CARD.exists():
     sys.exit(f"card source missing: {SOURCE_CARD}")
